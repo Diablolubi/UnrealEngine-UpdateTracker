@@ -7,7 +7,7 @@ import sys
 import traceback
 import requests
 from github import Github, Auth
-from github.GithubException import UnknownObjectException
+from github.GithubException import GithubException
 from openai import OpenAI
 import time
 from datetime import datetime, timedelta, timezone
@@ -28,7 +28,7 @@ def parse_utc(value):
 def read_checkpoint(repository):
     try:
         state_file = repository.get_contents(CHECKPOINT_PATH, ref=CHECKPOINT_REF)
-    except UnknownObjectException as error:
+    except GithubException as error:
         if error.status != 404:
             raise
         return {}, None
@@ -44,7 +44,7 @@ def save_checkpoint(repository, checkpoints, state_sha, checkpoint):
     else:
         try:
             repository.get_git_ref(f"heads/{CHECKPOINT_REF}")
-        except UnknownObjectException as error:
+        except GithubException as error:
             if error.status != 404:
                 raise
             default_tip = repository.get_branch(repository.default_branch).commit.sha

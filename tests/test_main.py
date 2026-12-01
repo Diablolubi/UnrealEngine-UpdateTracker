@@ -10,6 +10,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class FakeGithubException(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
 def load_main_module():
     requests_module = types.ModuleType("requests")
     requests_module.post = lambda *args, **kwargs: None
@@ -21,9 +27,7 @@ def load_main_module():
     sys.modules.setdefault("github", github_module)
 
     github_exception_module = types.ModuleType("github.GithubException")
-    github_exception_module.UnknownObjectException = type(
-        "UnknownObjectException", (Exception,), {}
-    )
+    github_exception_module.GithubException = FakeGithubException
     sys.modules.setdefault("github.GithubException", github_exception_module)
 
     openai_module = types.ModuleType("openai")
@@ -124,6 +128,17 @@ class CommitRangeTests(unittest.TestCase):
 
 
 class CheckpointPipelineTests(unittest.TestCase):
+    def test_missing_state_branch_is_initializable(self):
+        main = load_main_module()
+        repository = mock.Mock()
+        repository.get_contents.side_effect = FakeGithubException(404, "No commit found for the ref report-state")
+
+        self.assertEqual(main.read_checkpoint(repository), ({}, None))
+
+        repository.get_contents.side_effect = FakeGithubException(403, "Resource not accessible")
+        with self.assertRaises(FakeGithubException):
+            main.read_checkpoint(repository)
+
     def test_only_successful_continuous_publication_advances_checkpoint(self):
         main = load_main_module()
         client = mock.Mock()
