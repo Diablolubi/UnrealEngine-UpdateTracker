@@ -62,12 +62,20 @@ def fetch_commit_range(repository, tip, checkpoint, start, end, limit):
     if limit:
         return list(reversed(repository.get_commits(sha=tip.sha)[:limit]))
 
-    if end:
-        print(f"Backfilling {UE_BRANCH} commits from {start.isoformat()} through {end.isoformat()}.")
-        # Widen the API query at second precision, then apply the exact (start, end] range.
+    if start:
+        # Widen the API query at second precision, then apply the exact date range.
         one_second = timedelta(seconds=1)
-        candidates = repository.get_commits(sha=tip.sha, since=start - one_second, until=end + one_second)
-        return [commit for commit in reversed(list(candidates)) if start < commit.commit.committer.date <= end]
+        query = {"sha": tip.sha, "since": start - one_second}
+        if end:
+            query["until"] = end + one_second
+        upper_bound = end.isoformat() if end else "the current branch tip"
+        print(f"Backfilling {UE_BRANCH} commits from {start.isoformat()} through {upper_bound}.")
+        commits = []
+        for commit in reversed(list(repository.get_commits(**query))):
+            date = commit.commit.committer.date
+            if start < date and (end is None or date <= end):
+                commits.append(commit)
+        return commits
 
     if checkpoint:
         if commit_fingerprint(tip) == checkpoint["fingerprint"]:
@@ -79,10 +87,6 @@ def fetch_commit_range(repository, tip, checkpoint, start, end, limit):
         base = next((commit for commit in candidates if commit_fingerprint(commit) == checkpoint["fingerprint"]), None)
         if base is None:
             raise RuntimeError(f"The saved checkpoint is no longer reachable from {UE_BRANCH}.")
-    elif start:
-        base = next(iter(repository.get_commits(sha=tip.sha, until=start)), None)
-        if base is None:
-            raise RuntimeError(f"No commit on {UE_BRANCH} was found at the requested starting time.")
     else:
         print(f"Initializing the report checkpoint at the current {UE_BRANCH} tip.")
         return []

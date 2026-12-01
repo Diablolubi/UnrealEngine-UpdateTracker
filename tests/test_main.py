@@ -116,15 +116,37 @@ class CommitRangeTests(unittest.TestCase):
 
     def test_incomplete_comparison_fails(self):
         repository = mock.Mock()
-        repository.get_commits.return_value = [types.SimpleNamespace(sha="a" * 40)]
+        base = types.SimpleNamespace(sha="a" * 40)
+        repository.get_commits.return_value = [base]
         repository.compare.return_value = types.SimpleNamespace(
             status="ahead", total_commits=251, commits=[mock.sentinel.commit] * 250
         )
         tip = types.SimpleNamespace(sha="b" * 40)
-        start = self.main.parse_utc("2026-11-09T00:16:22Z")
+        checkpoint = {
+            "fingerprint": self.main.commit_fingerprint(base),
+            "committed_at": "2026-11-09T00:16:22+00:00",
+        }
 
         with self.assertRaisesRegex(RuntimeError, "complete commit range"):
-            self.main.fetch_commit_range(repository, tip, None, start, None, None)
+            self.main.fetch_commit_range(repository, tip, checkpoint, None, None, None)
+
+    def test_initial_catchup_excludes_commits_before_start_on_all_merged_branches(self):
+        start = self.main.parse_utc("2026-12-01T14:54:27Z")
+        before = start - self.main.timedelta(seconds=1)
+        after = start + self.main.timedelta(seconds=1)
+        commits = [
+            types.SimpleNamespace(commit=types.SimpleNamespace(committer=types.SimpleNamespace(date=timestamp)))
+            for timestamp in [after, start, before]
+        ]
+        repository = mock.Mock()
+        repository.get_commits.return_value = commits
+        tip = types.SimpleNamespace(sha="b" * 40)
+
+        actual = self.main.fetch_commit_range(repository, tip, None, start, None, None)
+
+        self.assertEqual(actual, [commits[0]])
+        repository.get_commits.assert_called_once_with(sha=tip.sha, since=before)
+        repository.compare.assert_not_called()
 
 
 class CheckpointPipelineTests(unittest.TestCase):
