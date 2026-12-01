@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import sys
 import types
@@ -202,6 +203,21 @@ class CheckpointPipelineTests(unittest.TestCase):
 
 
 class AnalyzeCommitsTests(unittest.TestCase):
+    def test_feishu_sends_one_utf8_card_for_a_combined_report(self):
+        main = load_main_module()
+        report = "### 渲染\n\n材质更新\n\n### 编辑器\n\n蓝图更新"
+        with mock.patch.object(main.requests, "post") as post:
+            post.return_value.json.return_value = {"code": 0}
+
+            self.assertTrue(main.send_feishu_notification("https://example.invalid/hook", report, "UE 更新汇总"))
+
+        post.assert_called_once()
+        payload = post.call_args.kwargs["data"]
+        self.assertIn("材质更新".encode("utf-8"), payload)
+        markdown = json.loads(payload)["card"]["elements"][0]["content"]
+        self.assertIn("蓝图更新", markdown)
+        self.assertEqual(post.call_args.kwargs["headers"], {"Content-Type": "application/json"})
+
     def test_analyze_commits_uses_deepseek_chat_completion_response_text(self):
         main = load_main_module()
         client = FakeDeepSeekClient()

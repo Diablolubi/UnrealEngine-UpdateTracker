@@ -411,7 +411,8 @@ def send_feishu_notification(webhook_url, message_text, title):
             }
         }
         
-        response = requests.post(webhook_url, json=payload)
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        response = requests.post(webhook_url, data=body, headers={"Content-Type": "application/json"})
         response.raise_for_status()
         result = response.json()
         if result.get("code") != 0:
