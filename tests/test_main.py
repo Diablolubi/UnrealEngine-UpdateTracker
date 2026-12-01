@@ -165,6 +165,9 @@ class CheckpointPipelineTests(unittest.TestCase):
     def test_only_successful_continuous_publication_advances_checkpoint(self):
         main = load_main_module()
         client = mock.Mock()
+        older_commit = make_commit()
+        older_commit.sha = "0123456789abcdef"
+        older_commit.commit.committer = types.SimpleNamespace(date=main.parse_utc("2026-11-09T00:16:22Z"))
         tip = make_commit()
         tip.commit.committer = types.SimpleNamespace(date=main.parse_utc("2026-12-01T14:54:27Z"))
         client.get_repo.return_value.get_branch.return_value.commit = tip
@@ -174,6 +177,7 @@ class CheckpointPipelineTests(unittest.TestCase):
             "COMMIT_SCAN_LIMIT": "",
             "COMMIT_RANGE_START": "",
             "COMMIT_RANGE_END": "",
+            "REPORT_LANGUAGE": "Chinese",
         }
         args = (client, mock.sentinel.ai, "model", False, None, None, False, None, None, False, None, True, "webhook")
 
@@ -181,16 +185,20 @@ class CheckpointPipelineTests(unittest.TestCase):
             mock.patch.dict(os.environ, options),
             mock.patch.object(main, "Github") as github,
             mock.patch.object(main, "read_checkpoint", return_value=({}, None)),
-            mock.patch.object(main, "fetch_commit_range", return_value=[tip]),
-            mock.patch.object(main, "analyze_commits_in_bulk", return_value="report"),
-            mock.patch.object(main, "send_feishu_notification", side_effect=[False, True, True]),
+            mock.patch.object(main, "fetch_commit_range", side_effect=[[older_commit, tip], [older_commit, tip], [tip]]),
+            mock.patch.object(main, "analyze_commits_in_bulk", return_value="report") as analyze,
+            mock.patch.object(main, "send_feishu_notification", side_effect=[False, True, True]) as send,
             mock.patch.object(main, "save_checkpoint") as save,
         ):
             with self.assertRaisesRegex(RuntimeError, "Feishu"):
                 main._run_main_pipeline(*args)
             save.assert_not_called()
+            analyze.reset_mock()
+            send.reset_mock()
 
             main._run_main_pipeline(*args)
+            analyze.assert_called_once_with(mock.sentinel.ai, "model", [older_commit, tip], "Chinese")
+            send.assert_called_once_with("webhook", "report", mock.ANY)
             save.assert_called_once_with(github.return_value.get_repo.return_value, {}, None, {
                 "fingerprint": main.commit_fingerprint(tip),
                 "committed_at": "2026-12-01T14:54:27+00:00",
