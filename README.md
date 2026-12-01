@@ -85,7 +85,8 @@
 -   **自動実行:** 設定されたスケジュール (デフォルトでは毎週月曜日 日本時間午前9時 / 月曜日 UTC 00:00) になると、自動的にワークフローが実行されます。
 -   **手動実行:** リポジトリの`Actions`タブに移動し、`Unreal Engine Update Tracker`ワークフローを選択して、`Run workflow`ボタンから手動で実行することも可能です。**注意: 手動実行はリポジトリの管理者のみが可能です。**
     -   **Report Language:** レポートを出力したい言語を自由に入力します（例: `Chinese`, `Japanese`, `English`）。デフォルトは `Chinese` です。
-    -   **Commit Scan Limit:** 手動実行時にスキャンする最新コミット数を指定できます。（デフォルト: 過去7日間）
+    -   **Commit Scan Limit:** 指定した件数の最新コミットを、チェックポイントを更新せずにスキャンします。定期実行は前回の正常処理時点からスキャンします。ブランチの初回実行時には現在の先端を記録します。
+    -   **Commit Range Start / End:** タイムゾーン付き ISO 8601 日時で `(Start, End]` を指定します。過去の範囲を処理してもチェックポイントは更新されません。チェックポイントがない場合は Start のみ指定すると、指定日時から現在の先端までをスキャンします。
     -   **Discussion Category:** レポートを投稿するDiscussionカテゴリ名。デフォルトは `Weekly Reports` です。
     -   **DeepSeek Model:** 解析に使用するAIモデル名。デフォルトは `deepseek-v4-flash` です。
     -   **Slack Webhook URL:** 一時的に使用するSlack Webhook URL。Secretの値を上書きします。

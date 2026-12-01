@@ -4,7 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       commit_scan_limit:
-        description: 'Number of recent commits to scan. If empty, the script defaults to the last 7 days.'
+        description: 'Scan this many recent commits without advancing the checkpoint.'
+        required: false
+        default: ''
+      commit_range_start:
+        description: 'UTC start for backfill. Without an end, seeds a branch with no checkpoint.'
+        required: false
+        default: ''
+      commit_range_end:
+        description: 'UTC end for backfill. A bounded backfill does not advance the checkpoint.'
         required: false
         default: ''
       report_language:
@@ -39,13 +47,17 @@ on:
     # Runs every Monday at 00:00 UTC (which is Monday 8:00 AM Beijing Time / 9:00 AM JST)
     - cron: '0 0 * * 1'
 
+concurrency:
+  group: ue-update-tracker-${{ inputs.commit_range_end || 'checkpoint' }}
+  cancel-in-progress: false
+
 jobs:
   run-update-check:
     runs-on: ubuntu-latest
     # Run on schedule or if manually triggered by the repository owner
     if: github.event_name == 'schedule' || github.actor == github.repository_owner
     permissions:
-      contents: write      # To update the state file (e.g., last_processed_commit.txt)
+      contents: write      # To update the checkpoint on the report-state branch
       issues: write        # To create issues for error reporting
       discussions: write   # To post the weekly summary reports
 
@@ -65,6 +77,8 @@ jobs:
       DISCUSSION_CATEGORY: ${{ github.event.inputs.discussion_category || vars.DISCUSSION_CATEGORY || 'Weekly Reports' }}
       UE_BRANCH: ${{ vars.UE_BRANCH || 'ue6-main' }}
       COMMIT_SCAN_LIMIT: ${{ github.event.inputs.commit_scan_limit }}
+      COMMIT_RANGE_START: ${{ github.event.inputs.commit_range_start }}
+      COMMIT_RANGE_END: ${{ github.event.inputs.commit_range_end }}
       SLACK_WEBHOOK_URL: ${{ github.event.inputs.slack_webhook_url || secrets.SLACK_WEBHOOK_URL }}
       SLACK_CHANNEL: ${{ github.event.inputs.slack_channel || secrets.SLACK_CHANNEL }}
       DISCORD_WEBHOOK_URL: ${{ github.event.inputs.discord_webhook_url || secrets.DISCORD_WEBHOOK_URL }}

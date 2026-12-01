@@ -61,10 +61,107 @@ def make_commit():
         sha="abcdef1234567890",
         html_url="https://github.example/commit/abcdef1",
         commit=types.SimpleNamespace(message="Add Nanite renderer update"),
+        parents=[],
         files=[
             types.SimpleNamespace(filename="Engine/Source/Runtime/Renderer/File.cpp")
         ],
     )
+
+
+class CommitRangeTests(unittest.TestCase):
+    def setUp(self):
+        self.main = load_main_module()
+
+    def test_saved_tip_is_used_as_the_base_of_the_full_comparison(self):
+        repository = mock.Mock()
+        base = types.SimpleNamespace(sha="a" * 40)
+        tip = types.SimpleNamespace(sha="b" * 40)
+        commits = [mock.sentinel.older_merged_commit, tip]
+        repository.get_commits.return_value = [base]
+        repository.compare.return_value = types.SimpleNamespace(
+            status="ahead", total_commits=2, commits=iter(commits)
+        )
+        checkpoint = {
+            "fingerprint": self.main.commit_fingerprint(base),
+            "committed_at": "2026-11-09T00:16:22+00:00",
+        }
+
+        actual = self.main.fetch_commit_range(repository, tip, checkpoint, None, None, None)
+
+        self.assertEqual(actual, commits)
+        self.assertNotIn(base.sha, checkpoint.values())
+        repository.compare.assert_called_once_with(base.sha, tip.sha, comparison_commits_per_page=100)
+
+    def test_historical_ranges_share_only_one_inclusive_edge(self):
+        start = self.main.parse_utc("2026-11-09T00:16:22Z")
+        end = self.main.parse_utc("2026-11-16T00:16:22Z")
+        before = start - self.main.timedelta(seconds=1)
+        after = end + self.main.timedelta(seconds=1)
+        commits = [
+            types.SimpleNamespace(commit=types.SimpleNamespace(committer=types.SimpleNamespace(date=timestamp)))
+            for timestamp in [after, end, start, before]
+        ]
+        repository = mock.Mock()
+        repository.get_commits.return_value = commits
+        tip = types.SimpleNamespace(sha="a" * 40)
+
+        actual = self.main.fetch_commit_range(repository, tip, None, start, end, None)
+
+        self.assertEqual(actual, [commits[1]])
+        repository.get_commits.assert_called_once_with(sha=tip.sha, since=before, until=after)
+
+    def test_incomplete_comparison_fails(self):
+        repository = mock.Mock()
+        repository.get_commits.return_value = [types.SimpleNamespace(sha="a" * 40)]
+        repository.compare.return_value = types.SimpleNamespace(
+            status="ahead", total_commits=251, commits=[mock.sentinel.commit] * 250
+        )
+        tip = types.SimpleNamespace(sha="b" * 40)
+        start = self.main.parse_utc("2026-11-09T00:16:22Z")
+
+        with self.assertRaisesRegex(RuntimeError, "complete commit range"):
+            self.main.fetch_commit_range(repository, tip, None, start, None, None)
+
+
+class CheckpointPipelineTests(unittest.TestCase):
+    def test_only_successful_continuous_publication_advances_checkpoint(self):
+        main = load_main_module()
+        client = mock.Mock()
+        tip = make_commit()
+        tip.commit.committer = types.SimpleNamespace(date=main.parse_utc("2026-12-01T14:54:27Z"))
+        client.get_repo.return_value.get_branch.return_value.commit = tip
+        options = {
+            "GITHUB_TOKEN": "test-token",
+            "GITHUB_REPOSITORY": "owner/tracker",
+            "COMMIT_SCAN_LIMIT": "",
+            "COMMIT_RANGE_START": "",
+            "COMMIT_RANGE_END": "",
+        }
+        args = (client, mock.sentinel.ai, "model", False, None, None, False, None, None, False, None, True, "webhook")
+
+        with (
+            mock.patch.dict(os.environ, options),
+            mock.patch.object(main, "Github") as github,
+            mock.patch.object(main, "read_checkpoint", return_value=({}, None)),
+            mock.patch.object(main, "fetch_commit_range", return_value=[tip]),
+            mock.patch.object(main, "analyze_commits_in_bulk", return_value="report"),
+            mock.patch.object(main, "send_feishu_notification", side_effect=[False, True, True]),
+            mock.patch.object(main, "save_checkpoint") as save,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Feishu"):
+                main._run_main_pipeline(*args)
+            save.assert_not_called()
+
+            main._run_main_pipeline(*args)
+            save.assert_called_once_with(github.return_value.get_repo.return_value, {}, None, {
+                "fingerprint": main.commit_fingerprint(tip),
+                "committed_at": "2026-12-01T14:54:27+00:00",
+            })
+
+            save.reset_mock()
+            with mock.patch.dict(os.environ, {"COMMIT_SCAN_LIMIT": "1"}):
+                main._run_main_pipeline(*args)
+            save.assert_not_called()
 
 
 class AnalyzeCommitsTests(unittest.TestCase):

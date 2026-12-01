@@ -1,5 +1,7 @@
 # main.py
 # This script will contain the core logic for checking Unreal Engine updates.
+import hashlib
+import json
 import os
 import sys
 import traceback
@@ -8,44 +10,90 @@ from github import Github, Auth
 from github.GithubException import UnknownObjectException
 from openai import OpenAI
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 UE_REPO_NAME = "EpicGames/UnrealEngine" # Target repository
-raw_limit = os.environ.get("COMMIT_SCAN_LIMIT") # Keep for manual override
-COMMIT_SCAN_LIMIT = int(raw_limit) if raw_limit and raw_limit.isdigit() else None
 UE_BRANCH = os.environ.get("UE_BRANCH", "ue6-main") # Target branch
+CHECKPOINT_REF = "report-state"
+CHECKPOINT_PATH = "state.json"
 
 
-def fetch_new_commits(github_client):
-    """
-    Fetches new commits from the UE repo.
-    - If COMMIT_SCAN_LIMIT is set (manual run), it fetches that many recent commits.
-    - Otherwise (scheduled run), it fetches commits from the last 7 days.
-    """
-    print(f"Fetching commits from {UE_REPO_NAME} on branch {UE_BRANCH}...")
+def parse_utc(value):
+    timestamp = datetime.fromisoformat(value)
+    if timestamp.utcoffset() is None:
+        raise ValueError("Commit range timestamps must include a UTC offset.")
+    return timestamp.astimezone(timezone.utc)
+
+
+def read_checkpoint(repository):
     try:
-        repo = github_client.get_repo(UE_REPO_NAME)
-        print("Successfully accessed repository.")
+        state_file = repository.get_contents(CHECKPOINT_PATH, ref=CHECKPOINT_REF)
+    except UnknownObjectException as error:
+        if error.status != 404:
+            raise
+        return {}, None
+    return json.loads(state_file.decoded_content), state_file.sha
 
-        if COMMIT_SCAN_LIMIT:
-            print(f"Manual override: Fetching the latest {COMMIT_SCAN_LIMIT} commits from branch '{UE_BRANCH}'.")
-            commits = repo.get_commits(sha=UE_BRANCH)
-            new_commits = list(commits[:COMMIT_SCAN_LIMIT])
-            new_commits.reverse() # Oldest to newest
-        else:
-            since_time = datetime.utcnow() - timedelta(days=7)
-            print(f"Scheduled run: Fetching commits from branch '{UE_BRANCH}' since {since_time.isoformat()} UTC...")
-            commits = repo.get_commits(sha=UE_BRANCH, since=since_time)
-            new_commits = list(commits)
-            # Commits from .get_commits(since=...) are already in chronological order.
 
-        print(f"Found {len(new_commits)} new commits.")
-        return new_commits
+def save_checkpoint(repository, checkpoints, state_sha, checkpoint):
+    checkpoints[UE_BRANCH] = checkpoint
+    content = json.dumps(checkpoints, indent=2, sort_keys=True) + "\n"
+    message = "Record successful Unreal Engine report checkpoint"
+    if state_sha:
+        repository.update_file(CHECKPOINT_PATH, message, content, state_sha, branch=CHECKPOINT_REF)
+    else:
+        try:
+            repository.get_git_ref(f"heads/{CHECKPOINT_REF}")
+        except UnknownObjectException as error:
+            if error.status != 404:
+                raise
+            default_tip = repository.get_branch(repository.default_branch).commit.sha
+            repository.create_git_ref(f"refs/heads/{CHECKPOINT_REF}", default_tip)
+        repository.create_file(CHECKPOINT_PATH, message, content, branch=CHECKPOINT_REF)
+    print(f"Saved report checkpoint for {UE_BRANCH}.")
 
-    except UnknownObjectException:
-        raise RuntimeError(f"Repository '{UE_REPO_NAME}' not found. Check PAT permissions.")
-    except Exception as e:
-        raise RuntimeError(f"An unexpected error occurred while fetching commits: {e}") from e
+
+def commit_fingerprint(commit):
+    # The tracker is public. Store a fingerprint of the private upstream SHA.
+    return hashlib.sha256(commit.sha.encode("ascii")).hexdigest()
+
+
+def fetch_commit_range(repository, tip, checkpoint, start, end, limit):
+    if limit:
+        return list(reversed(repository.get_commits(sha=tip.sha)[:limit]))
+
+    if end:
+        print(f"Backfilling {UE_BRANCH} commits from {start.isoformat()} through {end.isoformat()}.")
+        # Widen the API query at second precision, then apply the exact (start, end] range.
+        one_second = timedelta(seconds=1)
+        candidates = repository.get_commits(sha=tip.sha, since=start - one_second, until=end + one_second)
+        return [commit for commit in reversed(list(candidates)) if start < commit.commit.committer.date <= end]
+
+    if checkpoint:
+        if commit_fingerprint(tip) == checkpoint["fingerprint"]:
+            return []
+        committed_at = parse_utc(checkpoint["committed_at"])
+        one_second = timedelta(seconds=1)
+        candidates = repository.get_commits(sha=tip.sha, since=committed_at - one_second,
+                                            until=committed_at + one_second)
+        base = next((commit for commit in candidates if commit_fingerprint(commit) == checkpoint["fingerprint"]), None)
+        if base is None:
+            raise RuntimeError(f"The saved checkpoint is no longer reachable from {UE_BRANCH}.")
+    elif start:
+        base = next(iter(repository.get_commits(sha=tip.sha, until=start)), None)
+        if base is None:
+            raise RuntimeError(f"No commit on {UE_BRANCH} was found at the requested starting time.")
+    else:
+        print(f"Initializing the report checkpoint at the current {UE_BRANCH} tip.")
+        return []
+
+    if base.sha == tip.sha:
+        return []
+    comparison = repository.compare(base.sha, tip.sha, comparison_commits_per_page=100)
+    commits = list(comparison.commits)
+    if comparison.status != "ahead" or len(commits) != comparison.total_commits:
+        raise RuntimeError(f"Could not retrieve the complete commit range on {UE_BRANCH}.")
+    return commits
 
 
 def filter_commit(commit):
@@ -106,10 +154,6 @@ Files Changed:
 
         print(f"  > Sending aggregated prompt to DeepSeek for {len(commits)} commits (Language: {report_language})...")
         
-        # --- Start of Detailed Logging ---
-        # print(f"\n--- BULK PROMPT ---\n{prompt}\n--------------------")
-        # --- End of Detailed Logging ---
-
         response = client.chat.completions.create(
             model=model_name,
             messages=[
@@ -119,10 +163,6 @@ Files Changed:
         )
         response_text = response.choices[0].message.content
         
-        # --- Start of Detailed Logging ---
-        print(f"--- BULK RESPONSE ---\n{response_text}\n--------------------\n")
-        # --- End of Detailed Logging ---
-
         print(f"  < Received bulk response from DeepSeek.")
         
         return response_text
@@ -420,13 +460,11 @@ def main():
     deepseek_api_key = os.environ.get("DEEPSEEK_API_KEY")
     
     if not pat:
-        print("FATAL: UE_REPO_PAT environment variable not set.")
-        return
+        sys.exit("FATAL: UE_REPO_PAT environment variable not set.")
     print("UE_REPO_PAT found.")
         
     if not deepseek_api_key:
-        print("FATAL: DEEPSEEK_API_KEY environment variable not set.")
-        return
+        sys.exit("FATAL: DEEPSEEK_API_KEY environment variable not set.")
     print("DEEPSEEK_API_KEY found.")
     
     try:
@@ -439,8 +477,7 @@ def main():
         ai_client = OpenAI(api_key=deepseek_api_key, base_url="https://api.deepseek.com")
         print("DeepSeek API configured.")
     except Exception as e:
-        print(f"FATAL: Failed to initialize APIs: {e}")
-        return
+        sys.exit(f"FATAL: Failed to initialize APIs: {e}")
 
     # --- Notification Target Check ---
     print("\n--- 2. Checking Notification Targets ---")
@@ -457,8 +494,7 @@ def main():
     has_feishu_target = feishu_webhook_url
 
     if not has_discussion_target and not has_slack_target and not has_discord_target and not has_feishu_target:
-        print("FATAL: No notification target is configured. Please set at least one of the following: DISCUSSION_REPO/DISCUSSION_REPO_PAT, SLACK_WEBHOOK_URL/SLACK_CHANNEL, DISCORD_WEBHOOK_URL, or FEISHU_WEBHOOK_URL.")
-        return
+        sys.exit("FATAL: No notification target is configured. Please set at least one of the following: DISCUSSION_REPO/DISCUSSION_REPO_PAT, SLACK_WEBHOOK_URL/SLACK_CHANNEL, DISCORD_WEBHOOK_URL, or FEISHU_WEBHOOK_URL.")
     
     # Build notification config for error reporting
     notification_config = {
@@ -508,28 +544,62 @@ def _run_main_pipeline(
 ):
     """Core pipeline logic. Raises on failure so main() can catch and notify."""
 
-    # --- State and Commit Fetching ---
     print("\n--- 3. Fetching Commits ---")
-    new_commits = fetch_new_commits(github_client)
+    raw_limit = os.environ.get("COMMIT_SCAN_LIMIT")
+    raw_start = os.environ.get("COMMIT_RANGE_START")
+    raw_end = os.environ.get("COMMIT_RANGE_END")
+    limit = int(raw_limit) if raw_limit else None
+    start = parse_utc(raw_start) if raw_start else None
+    end = parse_utc(raw_end) if raw_end else None
+    if limit is not None and (limit <= 0 or start or end):
+        raise ValueError("Use either a positive commit scan limit or a date range.")
+    if end and (start is None or end <= start):
+        raise ValueError("The historical end time must follow its start time.")
 
-    if new_commits is None:
-        raise RuntimeError("Failed to fetch commits from GitHub.")
+    repository = github_client.get_repo(UE_REPO_NAME)
+    tip = repository.get_branch(UE_BRANCH).commit
+    continuous = not (limit or end)
+    checkpoint = None
+    if continuous:
+        tracker = Github(auth=Auth.Token(os.environ["GITHUB_TOKEN"])).get_repo(os.environ["GITHUB_REPOSITORY"])
+        checkpoints, state_sha = read_checkpoint(tracker)
+        checkpoint = checkpoints.get(UE_BRANCH)
+        if start and checkpoint:
+            raise ValueError(f"A checkpoint already exists for {UE_BRANCH}. Use both dates to backfill.")
 
-    if not new_commits:
-        print("No new commits found since last check. Exiting.")
-        return
+    new_commits = fetch_commit_range(repository, tip, checkpoint, start, end, limit)
+    print(f"Found {len(new_commits)} new commits on {UE_BRANCH}.")
 
     # --- Process Commits ---
     print("\n--- 4. Analyzing New Commits ---")
     important_commits = [commit for commit in new_commits if filter_commit(commit)]
-    
-    if not important_commits:
-        print("No potentially important commits found after filtering. Exiting.")
-        return
-        
     print(f"Found {len(important_commits)} potentially important commits to analyze.")
 
-    # --- Generate Report and Post Discussion ---
+    if important_commits:
+        publish_report(
+            ai_client, deepseek_model_name, important_commits, start, end,
+            has_discussion_target, discussion_repo_name, discussion_repo_pat,
+            has_slack_target, slack_webhook_url, slack_channel,
+            has_discord_target, discord_webhook_url,
+            has_feishu_target, feishu_webhook_url,
+        )
+
+    if continuous:
+        fingerprint = commit_fingerprint(tip)
+        if checkpoint is None or checkpoint["fingerprint"] != fingerprint:
+            save_checkpoint(tracker, checkpoints, state_sha, {
+                "fingerprint": fingerprint,
+                "committed_at": tip.commit.committer.date.isoformat(),
+            })
+
+
+def publish_report(
+    ai_client, deepseek_model_name, important_commits, start, end,
+    has_discussion_target, discussion_repo_name, discussion_repo_pat,
+    has_slack_target, slack_webhook_url, slack_channel,
+    has_discord_target, discord_webhook_url,
+    has_feishu_target, feishu_webhook_url,
+):
     print("\n--- 5. Generating and Sending Report ---")
     report_language = os.environ.get("REPORT_LANGUAGE", "Chinese")
     print(f"Report language set to: {report_language}")
@@ -538,37 +608,48 @@ def _run_main_pipeline(
     if not report_body:
         raise RuntimeError("Failed to generate report from AI. No content returned.")
 
-    report_title = f"Unreal Engine Weekly Report - {time.strftime('%Y-%m-%d')}"
+    if end:
+        report_title = f"Unreal Engine Weekly Report Backfill - {start:%Y-%m-%d} to {end:%Y-%m-%d} UTC"
+    else:
+        report_title = f"Unreal Engine Weekly Report - {time.strftime('%Y-%m-%d')}"
+    failed_deliveries = []
     
     # --- 5a. Post to GitHub Discussion ---
     if has_discussion_target:
         print("\n--- 5a. Posting to GitHub Discussion ---")
         discussion_category = os.environ.get("DISCUSSION_CATEGORY", "Weekly Reports")
         print(f"Attempting to post to repository '{discussion_repo_name}' in category: '{discussion_category}'")
-        create_discussion(discussion_repo_name, report_title, report_body, discussion_repo_pat, category_name=discussion_category)
+        if not create_discussion(discussion_repo_name, report_title, report_body, discussion_repo_pat, category_name=discussion_category):
+            failed_deliveries.append("GitHub Discussions")
     else:
         print("\n--- 5a. GitHub Discussion target not configured. Skipping. ---")
 
     # --- 5b. Post to Slack ---
     if has_slack_target:
         print("\n--- 5b. Posting to Slack ---")
-        send_slack_notification(slack_webhook_url, slack_channel, report_body, report_title)
+        if not send_slack_notification(slack_webhook_url, slack_channel, report_body, report_title):
+            failed_deliveries.append("Slack")
     else:
         print("\n--- 5b. Slack target not configured. Skipping. ---")
 
     # --- 5c. Post to Discord ---
     if has_discord_target:
         print("\n--- 5c. Posting to Discord ---")
-        send_discord_notification(discord_webhook_url, report_body, report_title)
+        if not send_discord_notification(discord_webhook_url, report_body, report_title):
+            failed_deliveries.append("Discord")
     else:
         print("\n--- 5c. Discord target not configured. Skipping. ---")
 
     # --- 5d. Post to Feishu ---
     if has_feishu_target:
         print("\n--- 5d. Posting to Feishu ---")
-        send_feishu_notification(feishu_webhook_url, report_body, report_title)
+        if not send_feishu_notification(feishu_webhook_url, report_body, report_title):
+            failed_deliveries.append("Feishu")
     else:
         print("\n--- 5d. Feishu target not configured. Skipping. ---")
+
+    if failed_deliveries:
+        raise RuntimeError(f"Report delivery failed for: {', '.join(failed_deliveries)}")
 
 
 if __name__ == "__main__":

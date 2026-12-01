@@ -88,10 +88,11 @@
 
 ## 🏃‍♀️ 如何运行
 
--   **自动运行：** 工作流根据配置的计划自动运行（默认每周一 UTC 00:00 / 北京时间 08:00）。
+-   **自动运行：** 工作流默认每周一北京时间 08:00 运行，扫描从上次成功处理的分支头到本次分支头的新增提交。一个分支首次运行时记录当前分支头。
 -   **手动运行：** 您也可以通过访问仓库的 `Actions` 选项卡，选择 `Unreal Engine Update Tracker` 工作流，然后点击 `Run workflow` 按钮来手动运行。**注意：手动运行受限于仓库管理员。**
     -   **Report Language：** 输入报告的语言（例如 `Chinese`, `English`, `Japanese`）。默认值：`Chinese`。
-    -   **Commit Scan Limit：** 指定手动运行要扫描的最近提交数量（默认：过去 7 天内的提交）。
+    -   **Commit Scan Limit：** 扫描指定数量的最新提交，不推进自动检查的进度。
+    -   **Commit Range Start / End：** 输入带时区的 ISO 8601 时间补报 `(Start, End]`，不推进自动检查的进度。分支尚无进度时，只填 Start 可从该时间初始化并扫描到当前分支头。
     -   **Discussion Category：** 发布报告的 Discussion 类别名称。默认值：`Weekly Reports`。
     -   **DeepSeek Model：** 用于分析的 AI 模型名称。默认值：`deepseek-v4-flash`。
     -   **Slack Webhook URL：** 要使用的临时 Slack Webhook URL，将覆盖 Secret。

@@ -91,7 +91,8 @@ It is strongly recommended to set `DISCUSSION_REPO` to a **fork of the Unreal En
 -   **Automatic Execution:** The workflow runs automatically on the configured schedule (defaults to every Monday 8:00 AM Beijing Time / Monday 00:00 UTC).
 -   **Manual Execution:** You can also run it manually by going to the repository's `Actions` tab, selecting the `Unreal Engine Update Tracker` workflow, and clicking the `Run workflow` button. **Note: Manual execution is restricted to repository administrators.**
     -   **Report Language:** Enter the language for the report (e.g., `Chinese`, `English`, `Japanese`). Default: `Chinese`.
-    -   **Commit Scan Limit:** Specify the number of recent commits to scan for manual runs (default: last 7 days).
+    -   **Commit Scan Limit:** Scan this many recent commits without advancing the checkpoint. Scheduled runs scan from the last successfully processed branch tip. A branch's first run records its current tip.
+    -   **Commit Range Start / End:** Enter ISO 8601 timestamps with time zones to backfill `(Start, End]` without advancing the checkpoint. If the branch has no checkpoint, enter only Start to initialize from that date and scan through the current tip.
     -   **Discussion Category:** The name of the Discussion category to post the report to. Default: `Weekly Reports`.
     -   **DeepSeek Model:** The name of the AI model to use for analysis. Default: `deepseek-v4-flash`.
     -   **Slack Webhook URL:** A temporary Slack Webhook URL to use, overriding the secret.
